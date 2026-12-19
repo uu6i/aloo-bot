@@ -195,7 +195,7 @@ def output_markup(admin=False):
 def extract_pychaos(page):
     m = re.search(r"<pre[^>]*>\s*<code>(.*?)</code>\s*</pre>", page, re.S | re.I)
     if not m:
-        raise RuntimeError("pychaos: no source block")
+        return None, ""
     version = ""
     v = re.search(r"<title>[^|]*\|\s*Python\s*([\d.]+)</title>", page, re.I)
     if v:
@@ -229,9 +229,11 @@ def decompile_pychaos(path, deobf=False):
             continue
         if not g.ok:
             raise RuntimeError(f"pychaos result: HTTP {g.status_code}")
-        source, _ = extract_pychaos(g.text)
-        if source.strip():
-            return source
+        source, version = extract_pychaos(g.text)
+        if source is not None:
+            if "failed" in g.text.lower() and not source.strip():
+                raise RuntimeError("pychaos: reported failure")
+            return source, version
         time.sleep(2)
     raise RuntimeError("pychaos: timeout")
 
@@ -239,33 +241,47 @@ def decompile_pychaos(path, deobf=False):
 def decompile_pylingual(path, deobf=False):
     s = requests.Session()
     s.verify = False
+    base = "https://api.pylingual.io"
     with path.open("rb") as fh:
         r = s.post(
-            "https://api.pylingual.io/upload",
+            f"{base}/upload",
             files={"file": (path.name, fh, "application/octet-stream")},
+            data={"fileName": path.name},
             timeout=120,
         )
     if not r.ok:
-        raise RuntimeError(f"pylingual upload: HTTP {r.status_code}")
-    ident = r.json().get("identifier") or r.json().get("id")
-    if not ident:
-        raise RuntimeError("pylingual: no identifier")
-    deadline = time.time() + 600
-    while time.time() < deadline:
+        raise RuntimeError(f"pylingual upload: HTTP {r.status_code} {r.text[:120]}")
+    j = r.json()
+    if not j.get("success") or not j.get("identifier"):
+        raise RuntimeError(f"pylingual upload rejected: {str(j)[:120]}")
+    ident = j["identifier"]
+    try:
+        deadline = time.time() + 900
+        while time.time() < deadline:
+            q = s.get(f"{base}/get_progress", params={"identifier": ident}, timeout=60)
+            if not q.ok:
+                raise RuntimeError(f"pylingual progress: HTTP {q.status_code}")
+            stage = q.json().get("stage")
+            if stage in ("error", "failed"):
+                raise RuntimeError(f"pylingual: stage {stage}")
+            if stage in ("done", "completed", "finished"):
+                break
+            time.sleep(3)
+        else:
+            raise RuntimeError("pylingual: timeout")
+        v = s.get(f"{base}/view_chimera", params={"identifier": ident}, timeout=60)
+        if not v.ok:
+            raise RuntimeError(f"pylingual view: HTTP {v.status_code}")
+        payload = v.json()["editor_content"]
+        raw = payload["file_raw_python"]
+        if not raw.get("decompilation_successful"):
+            raise RuntimeError("pylingual: decompilation unsuccessful")
+        return raw["editor_content"], payload.get("python_version", "")
+    finally:
         try:
-            p = s.get("https://api.pylingual.io/get_progress", params={"identifier": ident}, timeout=60)
-            if p.ok and p.json().get("status") in ("complete", "completed", "done"):
-                view = s.get("https://api.pylingual.io/view_chimera", params={"identifier": ident}, timeout=60)
-                if view.ok:
-                    payload = view.json()
-                    source = payload.get("editor_content", {}).get("file_raw_python", {}).get("editor_content")
-                    if source and source.strip():
-                        s.delete("https://api.pylingual.io/delete", params={"identifier": ident}, timeout=30)
-                        return source
-        except (requests.RequestException, ValueError):
+            s.delete(f"{base}/delete", params={"identifier": ident}, timeout=30)
+        except requests.RequestException:
             pass
-        time.sleep(2)
-    raise RuntimeError("pylingual: timeout")
 
 
 def download_telegram_file(file_id):
@@ -280,7 +296,7 @@ def process_job(chat_id, file_id, filename, status_id, admin):
     local = None
     try:
         content = download_telegram_file(file_id)
-        name = pathlib.Path(filename).name
+        name = re.sub(r"[^A-Za-z0-9_.-]", "_", pathlib.Path(filename).name) or "input.pyc"
         if len(content) > 10 * 1024 * 1024:
             raise RuntimeError("too large: 10 MB max")
         local = TMP / f"{uuid.uuid4().hex}.pyc"
@@ -298,31 +314,31 @@ def process_job(chat_id, file_id, filename, status_id, admin):
             for future in as_completed(futures):
                 engine = futures[future]
                 try:
-                    results.append((engine, future.result()))
+                    source, version = future.result()
+                    results.append((engine, source, version))
                 except Exception as exc:
                     failed.append(f"{engine}: {str(exc)[:80]}")
         if not results:
             raise RuntimeError("; ".join(failed) or "no output")
         stem = pathlib.Path(name).stem or "source"
         markup = output_markup(admin)
-        for engine, source in results:
+        for engine, source, version in results:
             out_name = f"{stem}_{engine}.py"
             caption = panel([
                 ("file", name),
                 ("engine", engine),
+                ("version", version or "?"),
                 ("lines", len(source.splitlines())),
                 ("ttl", f"{SETTINGS['ttl']}s" if SETTINGS["ttl"] else "off"),
             ])
-            res = SESSION.post(
-                f"{API}/sendDocument",
-                data={"chat_id": chat_id, "caption": caption, "parse_mode": "HTML",
-                      "reply_markup": compact(markup)},
+            res = api(
+                "sendDocument",
+                {"chat_id": chat_id, "caption": caption, "parse_mode": "HTML",
+                 "reply_markup": compact(markup)},
                 files={"document": (out_name, io.BytesIO(source.encode("utf-8")), "text/x-python")},
                 timeout=120,
             )
-            if not res.ok:
-                raise RuntimeError(f"sendDocument: HTTP {res.status_code}")
-            mid = res.json()["result"]["message_id"]
+            mid = res["result"]["message_id"]
             schedule_delete(chat_id, mid, SETTINGS["ttl"])
             react(chat_id, mid, "✅")
         edit_text(chat_id, status_id, panel([("file", name), ("state", "done"), ("outputs", len(results))]))
@@ -408,7 +424,7 @@ def handle_callback(callback):
     mid = callback["message"]["message_id"]
     data = callback.get("data", "")
     admin = is_admin(chat_id)
-    if data in ("eng:", "ttl:", "deobf:") and not admin:
+    if not admin and data.startswith(("eng:", "ttl:", "deobf:", "status", "keep")):
         answer(callback["id"], "admin only")
         return
     answer(callback["id"])
