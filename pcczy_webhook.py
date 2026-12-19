@@ -29,6 +29,7 @@ SESSION = requests.Session()
 SESSION.verify = False
 requests.packages.urllib3.disable_warnings()
 
+ENGINES = ("pychaos", "pylingual")
 SETTINGS = {"engine": "pychaos", "ttl": 120, "deobf": False}
 DELETE_AT = {}
 DELETE_LOCK = threading.Lock()
@@ -67,6 +68,10 @@ def panel(pairs):
 
 def button(text, data):
     return {"text": text, "callback_data": data}
+
+
+def is_admin(chat_id):
+    return chat_id == ADMIN_CHAT_ID
 
 
 def schedule_delete(chat_id, message_id, seconds):
@@ -131,14 +136,23 @@ def react(chat_id, message_id, emoji="👀", big=False):
         pass
 
 
-def answer(callback_id):
+def answer(callback_id, text=None):
+    data = {"callback_query_id": callback_id}
+    if text:
+        data["text"] = text
     try:
-        api("answerCallbackQuery", {"callback_query_id": callback_id})
+        api("answerCallbackQuery", data)
     except Exception:
         pass
 
 
-def settings_text():
+def settings_text(admin=False):
+    if not admin:
+        return panel([
+            ("bot", BOT_NAME),
+            ("input", "send .pyc"),
+            ("help", "/start"),
+        ])
     return panel([
         ("bot", BOT_NAME),
         ("engine", SETTINGS["engine"]),
@@ -148,7 +162,9 @@ def settings_text():
     ])
 
 
-def settings_markup():
+def settings_markup(admin=False):
+    if not admin:
+        return {"inline_keyboard": [[button("REACT", "react")]]}
     return {"inline_keyboard": [
         [button("PYCHAOS", "eng:pychaos"), button("PYLINGUAL", "eng:pylingual"), button("BOTH", "eng:both")],
         [button("TTL 30", "ttl:30"), button("TTL 120", "ttl:120"), button("TTL 900", "ttl:900"), button("TTL OFF", "ttl:0")],
@@ -170,8 +186,10 @@ def status_text():
     ])
 
 
-def output_markup():
-    return {"inline_keyboard": [[button("KEEP", "keep"), button("DELETE", "del"), button("REACT", "react")]]}
+def output_markup(admin=False):
+    if admin:
+        return {"inline_keyboard": [[button("KEEP", "keep"), button("DELETE", "del"), button("REACT", "react")]]}
+    return {"inline_keyboard": [[button("DELETE", "del"), button("REACT", "react")]]}
 
 
 def extract_pychaos(page):
@@ -211,55 +229,43 @@ def decompile_pychaos(path, deobf=False):
             continue
         if not g.ok:
             raise RuntimeError(f"pychaos result: HTTP {g.status_code}")
-        try:
-            return extract_pychaos(g.text)
-        except RuntimeError:
-            time.sleep(2)
+        source, _ = extract_pychaos(g.text)
+        if source.strip():
+            return source
+        time.sleep(2)
     raise RuntimeError("pychaos: timeout")
 
 
 def decompile_pylingual(path, deobf=False):
     s = requests.Session()
     s.verify = False
-    base = "https://api.pylingual.io"
     with path.open("rb") as fh:
         r = s.post(
-            f"{base}/upload",
+            "https://api.pylingual.io/upload",
             files={"file": (path.name, fh, "application/octet-stream")},
-            data={"fileName": path.name},
             timeout=120,
         )
     if not r.ok:
         raise RuntimeError(f"pylingual upload: HTTP {r.status_code}")
-    ident = r.json().get("identifier")
+    ident = r.json().get("identifier") or r.json().get("id")
     if not ident:
         raise RuntimeError("pylingual: no identifier")
-    try:
-        deadline = time.time() + 900
-        while time.time() < deadline:
-            q = s.get(f"{base}/get_progress", params={"identifier": ident}, timeout=60)
-            stage = q.json().get("stage")
-            if stage in ("done", "completed", "finished"):
-                break
-            if stage in ("error", "failed"):
-                raise RuntimeError("pylingual: failed")
-            time.sleep(3)
-        else:
-            raise RuntimeError("pylingual: timeout")
-        v = s.get(f"{base}/view_chimera", params={"identifier": ident}, timeout=60)
-        payload = v.json()["editor_content"]
-        raw = payload["file_raw_python"]
-        if not raw.get("decompilation_successful"):
-            raise RuntimeError("pylingual: unsuccessful")
-        return raw["editor_content"], payload.get("python_version", "")
-    finally:
+    deadline = time.time() + 600
+    while time.time() < deadline:
         try:
-            s.delete(f"{base}/delete", params={"identifier": ident}, timeout=30)
-        except Exception:
+            p = s.get("https://api.pylingual.io/get_progress", params={"identifier": ident}, timeout=60)
+            if p.ok and p.json().get("status") in ("complete", "completed", "done"):
+                view = s.get("https://api.pylingual.io/view_chimera", params={"identifier": ident}, timeout=60)
+                if view.ok:
+                    payload = view.json()
+                    source = payload.get("editor_content", {}).get("file_raw_python", {}).get("editor_content")
+                    if source and source.strip():
+                        s.delete("https://api.pylingual.io/delete", params={"identifier": ident}, timeout=30)
+                        return source
+        except (requests.RequestException, ValueError):
             pass
-
-
-ENGINES = {"pychaos": decompile_pychaos, "pylingual": decompile_pylingual}
+        time.sleep(2)
+    raise RuntimeError("pylingual: timeout")
 
 
 def download_telegram_file(file_id):
@@ -267,48 +273,65 @@ def download_telegram_file(file_id):
     r = SESSION.get(f"https://api.telegram.org/file/bot{TOKEN}/{file_path}", timeout=120)
     if not r.ok:
         raise RuntimeError(f"download: HTTP {r.status_code}")
-    local = TMP / f"{uuid.uuid4().hex}.pyc"
-    local.write_bytes(r.content)
-    return local
+    return r.content
 
 
-def process_job(chat_id, file_id, filename, status_id):
+def process_job(chat_id, file_id, filename, status_id, admin):
     local = None
     try:
-        local = download_telegram_file(file_id)
-        name = re.sub(r"[^A-Za-z0-9_.-]", "_", filename) or "input.pyc"
-        edit_text(chat_id, status_id, panel([("file", name), ("state", "decompiling")]))
-        engines = ["pychaos", "pylingual"] if SETTINGS["engine"] == "both" else [SETTINGS["engine"]]
-        with ThreadPoolExecutor(max_workers=len(engines)) as ex:
-            futures = {ex.submit(ENGINES[e], local, SETTINGS["deobf"]): e for e in engines}
-            results = []
-            for fut in as_completed(futures):
-                engine = futures[fut]
-                source, version = fut.result()
-                results.append((engine, source, version))
-        for engine, source, version in results:
-            out_name = f"{pathlib.Path(name).stem}_{engine}.py"
+        content = download_telegram_file(file_id)
+        name = pathlib.Path(filename).name
+        if len(content) > 10 * 1024 * 1024:
+            raise RuntimeError("too large: 10 MB max")
+        local = TMP / f"{uuid.uuid4().hex}.pyc"
+        local.write_bytes(content)
+        engines = ENGINES if SETTINGS["engine"] == "both" else (SETTINGS["engine"],)
+        results = []
+        failed = []
+        with ThreadPoolExecutor(max_workers=len(engines)) as pool:
+            futures = {}
+            for engine in engines:
+                if engine == "pychaos":
+                    futures[pool.submit(decompile_pychaos, local, SETTINGS["deobf"])] = engine
+                else:
+                    futures[pool.submit(decompile_pylingual, local, SETTINGS["deobf"])] = engine
+            for future in as_completed(futures):
+                engine = futures[future]
+                try:
+                    results.append((engine, future.result()))
+                except Exception as exc:
+                    failed.append(f"{engine}: {str(exc)[:80]}")
+        if not results:
+            raise RuntimeError("; ".join(failed) or "no output")
+        stem = pathlib.Path(name).stem or "source"
+        markup = output_markup(admin)
+        for engine, source in results:
+            out_name = f"{stem}_{engine}.py"
             caption = panel([
                 ("file", name),
                 ("engine", engine),
-                ("version", version or "?"),
                 ("lines", len(source.splitlines())),
                 ("ttl", f"{SETTINGS['ttl']}s" if SETTINGS["ttl"] else "off"),
             ])
-            res = api(
-                "sendDocument",
-                {"chat_id": chat_id, "caption": caption, "parse_mode": "HTML",
-                 "reply_markup": compact(output_markup())},
+            res = SESSION.post(
+                f"{API}/sendDocument",
+                data={"chat_id": chat_id, "caption": caption, "parse_mode": "HTML",
+                      "reply_markup": compact(markup)},
                 files={"document": (out_name, io.BytesIO(source.encode("utf-8")), "text/x-python")},
                 timeout=120,
             )
-            mid = res["result"]["message_id"]
+            if not res.ok:
+                raise RuntimeError(f"sendDocument: HTTP {res.status_code}")
+            mid = res.json()["result"]["message_id"]
             schedule_delete(chat_id, mid, SETTINGS["ttl"])
             react(chat_id, mid, "✅")
         edit_text(chat_id, status_id, panel([("file", name), ("state", "done"), ("outputs", len(results))]))
         schedule_delete(chat_id, status_id, 10)
     except Exception as e:
-        edit_text(chat_id, status_id, panel([("state", "error"), ("detail", str(e)[:180])]))
+        try:
+            edit_text(chat_id, status_id, panel([("state", "error"), ("detail", str(e)[:180])]))
+        except Exception:
+            pass
         schedule_delete(chat_id, status_id, 30)
     finally:
         if local:
@@ -321,17 +344,22 @@ def process_job(chat_id, file_id, filename, status_id):
 def handle_command(message):
     chat_id = message["chat"]["id"]
     mid = message["message_id"]
+    admin = is_admin(chat_id)
     parts = message.get("text", "").strip().split()
     cmd = parts[0].lower().split("@")[0]
     arg = parts[1].lower() if len(parts) > 1 else ""
 
     if cmd in ("/start", "/help"):
-        send_text(chat_id, settings_text(), settings_markup())
+        send_text(chat_id, settings_text(admin), settings_markup(admin))
         react(chat_id, mid, "⚡")
-    elif cmd == "/engine":
+        return
+    if not admin:
+        return
+    if cmd == "/engine":
         if arg in ENGINES or arg == "both":
             SETTINGS["engine"] = arg
-        send_text(chat_id, panel([("engine", SETTINGS["engine"] if arg in ENGINES or arg == "both" else "pychaos|pylingual|both")]), ttl=10)
+        value = SETTINGS["engine"] if arg in ENGINES or arg == "both" else "pychaos|pylingual|both"
+        send_text(chat_id, panel([("engine", value)]), ttl=10)
     elif cmd == "/ttl":
         try:
             value = int(arg)
@@ -359,8 +387,6 @@ def handle_command(message):
             except Exception:
                 pass
         send_text(chat_id, panel([("cleanup", len(keys))]), ttl=10)
-    else:
-        send_text(chat_id, panel([("error", "unknown command")]), ttl=10)
 
 
 def handle_document(message):
@@ -374,26 +400,38 @@ def handle_document(message):
         return
     react(chat_id, mid, "👀")
     status_id = send_text(chat_id, panel([("file", filename), ("state", "queued")]))
-    POOL.submit(process_job, chat_id, doc["file_id"], filename, status_id)
+    POOL.submit(process_job, chat_id, doc["file_id"], filename, status_id, is_admin(chat_id))
 
 
 def handle_callback(callback):
     chat_id = callback["message"]["chat"]["id"]
     mid = callback["message"]["message_id"]
     data = callback.get("data", "")
+    admin = is_admin(chat_id)
+    if data in ("eng:", "ttl:", "deobf:") and not admin:
+        answer(callback["id"], "admin only")
+        return
     answer(callback["id"])
-
+    if not admin:
+        if data == "react":
+            react(chat_id, mid, "⚡", big=True)
+        elif data == "del":
+            try:
+                api("deleteMessage", {"chat_id": chat_id, "message_id": mid})
+            except Exception:
+                pass
+        return
     if data.startswith("eng:"):
         SETTINGS["engine"] = data.split(":", 1)[1]
-        edit_text(chat_id, mid, settings_text(), settings_markup())
+        edit_text(chat_id, mid, settings_text(True), settings_markup(True))
     elif data.startswith("ttl:"):
         SETTINGS["ttl"] = int(data.split(":", 1)[1])
-        edit_text(chat_id, mid, settings_text(), settings_markup())
+        edit_text(chat_id, mid, settings_text(True), settings_markup(True))
     elif data.startswith("deobf:"):
         SETTINGS["deobf"] = data.endswith("1")
-        edit_text(chat_id, mid, settings_text(), settings_markup())
+        edit_text(chat_id, mid, settings_text(True), settings_markup(True))
     elif data == "status":
-        edit_text(chat_id, mid, status_text(), settings_markup())
+        edit_text(chat_id, mid, status_text(), settings_markup(True))
     elif data == "react":
         react(chat_id, mid, "⚡", big=True)
     elif data == "keep":
@@ -410,11 +448,11 @@ def handle_callback(callback):
 def process_update(update):
     if "callback_query" in update:
         cq = update["callback_query"]
-        if cq.get("message", {}).get("chat", {}).get("id") == ADMIN_CHAT_ID:
+        if cq.get("message", {}).get("chat", {}).get("id") is not None:
             handle_callback(cq)
         return
     message = update.get("message") or update.get("edited_message")
-    if not message or message.get("chat", {}).get("id") != ADMIN_CHAT_ID:
+    if not message or message.get("chat", {}).get("id") is None:
         return
     if message.get("text", "").startswith("/"):
         handle_command(message)

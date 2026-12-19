@@ -14,10 +14,13 @@ import urllib3
 urllib3.disable_warnings()
 
 ROOT = pathlib.Path(__file__).resolve().parent
-BOT_TOKEN = "9103955707:AAE1N9O-YB9lvubZhjFPRqX0b4MpNp_IsK4"
-WEBHOOK_SECRET = "pcczy-7f3a9d2e"
 REPO_NAME = os.environ.get("REPO_NAME", "pcczy-decompiler")
 SERVICE_NAME = os.environ.get("SERVICE_NAME", "pcczy-decompiler")
+WORK_DIR = ROOT / os.environ.get("WORK_DIR", "")
+ENTRYPOINT = os.environ.get("ENTRYPOINT", "pcczy_webhook")
+BOT_TOKEN = os.environ.get("DEPLOY_BOT_TOKEN", "9103955707:AAE1N9O-YB9lvubZhjFPRqX0b4MpNp_IsK4")
+WEBHOOK_SECRET = os.environ.get("DEPLOY_WEBHOOK_SECRET", "pcczy-7f3a9d2e")
+BOT_TOKEN_VAR = os.environ.get("BOT_TOKEN_VAR", "BOT_TOKEN")
 DEPLOY_TIMEOUT = int(os.environ.get("DEPLOY_TIMEOUT", "900"))
 
 
@@ -53,7 +56,7 @@ def request(method, url, token=None, payload=None, params=None, timeout=60):
 
 def run(cmd, env=None, check=True):
     print(f"$ {' '.join(cmd)}")
-    return subprocess.run(cmd, cwd=ROOT, env=env, check=check, text=True, capture_output=True)
+    return subprocess.run(cmd, cwd=WORK_DIR, env=env, check=check, text=True, capture_output=True)
 
 
 def gh_user(gh_token):
@@ -75,7 +78,7 @@ def ensure_repo(gh_token, login):
         payload={
             "name": REPO_NAME,
             "private": True,
-            "description": "pcczy decompiler Telegram webhook service",
+            "description": f"{SERVICE_NAME} Telegram webhook service",
             "auto_init": False,
         },
     )
@@ -143,7 +146,7 @@ def create_render_service(render_token, owner_id, repo_url):
         "branch": "main",
         "autoDeployTrigger": "commit",
         "envVars": [
-            {"key": "BOT_TOKEN", "value": BOT_TOKEN},
+            {"key": BOT_TOKEN_VAR, "value": BOT_TOKEN},
             {"key": "ADMIN_CHAT_ID", "value": "8605542364"},
             {"key": "WEBHOOK_SECRET", "value": WEBHOOK_SECRET},
             {"key": "PYTHON_VERSION", "value": "3.14.0"},
@@ -154,7 +157,7 @@ def create_render_service(render_token, owner_id, repo_url):
             "region": "oregon",
             "envSpecificDetails": {
                 "buildCommand": "pip install -r requirements.txt",
-                "startCommand": "gunicorn pcczy_webhook:app --bind 0.0.0.0:$PORT --workers 1 --threads 8 --timeout 120",
+                "startCommand": f"gunicorn {ENTRYPOINT}:app --bind 0.0.0.0:$PORT --workers 1 --threads 8 --timeout 120",
             },
             "healthCheckPath": "/health",
         },
