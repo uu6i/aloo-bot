@@ -167,6 +167,18 @@ def create_render_service(render_token, owner_id, repo_url):
     return data["service"], data.get("deployId")
 
 
+def trigger_deploy(render_token, service_id):
+    data = request(
+        "POST",
+        f"https://api.render.com/v1/services/{service_id}/deploys",
+        render_token,
+        payload={"clearCache": "do_not_clear"},
+    )
+    deploy = data.get("deploy") or data
+    print(f"deploy: triggered {deploy.get('id')}")
+    return deploy.get("id")
+
+
 def wait_deploy(render_token, service_id, deploy_id):
     if not deploy_id:
         return
@@ -247,6 +259,7 @@ def main():
     deploy_id = None
     if service:
         print(f"render: using existing service {service['id']}")
+        deploy_id = trigger_deploy(render_token, service["id"])
     else:
         service, deploy_id = create_render_service(render_token, owner_id, repo_url)
     url = service_url(service)
