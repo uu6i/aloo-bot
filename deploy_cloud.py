@@ -174,9 +174,19 @@ def trigger_deploy(render_token, service_id):
         render_token,
         payload={"clearCache": "do_not_clear"},
     )
-    deploy = data.get("deploy") or data
-    print(f"deploy: triggered {deploy.get('id')}")
-    return deploy.get("id")
+    deploy = (data or {}).get("deploy") or data or {}
+    deploy_id = deploy.get("id")
+    if not deploy_id:
+        deploys = request(
+            "GET",
+            f"https://api.render.com/v1/services/{service_id}/deploys",
+            render_token,
+            params={"limit": 1},
+        )
+        if deploys:
+            deploy_id = deploys[0]["deploy"]["id"]
+    print(f"deploy: triggered {deploy_id}")
+    return deploy_id
 
 
 def wait_deploy(render_token, service_id, deploy_id):
