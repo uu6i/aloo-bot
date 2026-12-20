@@ -1,0 +1,3 @@
+pingservice started
+ping https://pcczy-decompiler.onrender.com/health -> HTTP 200
+ping https://pcczy-elf.onrender.com/health -> HTTP 200

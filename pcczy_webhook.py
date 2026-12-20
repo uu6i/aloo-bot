@@ -316,6 +316,10 @@ def process_job(chat_id, file_id, filename, status_id, admin):
                 try:
                     source, version = future.result()
                     results.append((engine, source, version))
+                    try:
+                        edit_text(chat_id, status_id, panel([("file", name), ("state", f"decompiling with {engine}...")]))
+                    except Exception:
+                        pass
                 except Exception as exc:
                     failed.append(f"{engine}: {str(exc)[:80]}")
         if not results:
